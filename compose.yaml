@@ -1,0 +1,120 @@
+services:
+    laravel.test:
+        build:
+            context: './vendor/laravel/sail/runtimes/8.6'
+            dockerfile: Dockerfile
+            args:
+                WWWGROUP: '${WWWGROUP}'
+        image: 'sail-8.6/app'
+        extra_hosts:
+            - 'host.docker.internal:host-gateway'
+        ports:
+            - '${APP_PORT:-80}:80'
+            - '${VITE_PORT:-5173}:${VITE_PORT:-5173}'
+        environment:
+            WWWUSER: '${WWWUSER}'
+            LARAVEL_SAIL: 1
+            XDEBUG_MODE: '${SAIL_XDEBUG_MODE:-off}'
+            XDEBUG_CONFIG: '${SAIL_XDEBUG_CONFIG:-client_host=host.docker.internal}'
+            IGNITION_LOCAL_SITES_PATH: '${PWD}'
+        volumes:
+            - '.:/var/www/html'
+        networks:
+            - sail
+        depends_on:
+            mysql:
+                condition: service_started
+            minio-init:
+                condition: service_completed_successfully
+    mysql:
+        image: 'mysql:8.4'
+        ports:
+            - '${FORWARD_DB_PORT:-3306}:3306'
+        environment:
+            MYSQL_ROOT_PASSWORD: '${DB_PASSWORD}'
+            MYSQL_ROOT_HOST: '%'
+            MYSQL_DATABASE: '${DB_DATABASE}'
+            MYSQL_USER: '${DB_USERNAME}'
+            MYSQL_PASSWORD: '${DB_PASSWORD}'
+            MYSQL_ALLOW_EMPTY_PASSWORD: 1
+            MYSQL_EXTRA_OPTIONS: '${MYSQL_EXTRA_OPTIONS:-}'
+        volumes:
+            - 'sail-mysql:/var/lib/mysql'
+            - './vendor/laravel/sail/database/mysql/create-testing-database.sh:/docker-entrypoint-initdb.d/10-create-testing-database.sh'
+        networks:
+            - sail
+        healthcheck:
+            test:
+                - CMD
+                - mysqladmin
+                - ping
+                - '-p${DB_PASSWORD}'
+            retries: 3
+            timeout: 5s
+    minio:
+        image: 'pgsty/silo:RELEASE.2026-12-16T00-00-00Z'
+        command: ['server', '/data', '--console-address', ':9001']
+        ports:
+            - '127.0.0.1:${MINIO_API_PORT:-9000}:9000'
+            - '127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001'
+        environment:
+            MINIO_ROOT_USER: '${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}'
+            MINIO_ROOT_PASSWORD: '${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}'
+        volumes:
+            - 'sail-minio:/data'
+        networks:
+            - sail
+        healthcheck:
+            test: ['CMD-SHELL', 'curl --fail --silent http://localhost:9000/minio/health/ready || exit 1']
+            interval: 5s
+            timeout: 3s
+            retries: 20
+            start_period: 10s
+    minio-init:
+        image: 'pgsty/silo:RELEASE.2026-12-16T00-00-00Z'
+        entrypoint: ['/bin/sh', '-ec']
+        command:
+            - |
+                mcli alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+                mcli ready local
+                mcli mb --ignore-existing "local/$$MINIO_BUCKET"
+                cat > /tmp/cv-studio-policy.json <<EOF
+                {
+                  "Version": "2012-10-17",
+                  "Statement": [
+                    {
+                      "Effect": "Allow",
+                      "Action": ["s3:ListBucket", "s3:GetBucketLocation", "s3:ListBucketMultipartUploads"],
+                      "Resource": ["arn:aws:s3:::$$MINIO_BUCKET"]
+                    },
+                    {
+                      "Effect": "Allow",
+                      "Action": ["s3:AbortMultipartUpload", "s3:DeleteObject", "s3:GetObject", "s3:ListMultipartUploadParts", "s3:PutObject"],
+                      "Resource": ["arn:aws:s3:::$$MINIO_BUCKET/*"]
+                    }
+                  ]
+                }
+                EOF
+                mcli admin policy info local cv-studio-files >/dev/null 2>&1 || mcli admin policy create local cv-studio-files /tmp/cv-studio-policy.json
+                mcli admin user info local "$$MINIO_APP_USER" >/dev/null 2>&1 || mcli admin user add local "$$MINIO_APP_USER" "$$MINIO_APP_PASSWORD"
+                mcli admin policy attach local cv-studio-files --user "$$MINIO_APP_USER"
+        environment:
+            MINIO_ROOT_USER: '${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}'
+            MINIO_ROOT_PASSWORD: '${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}'
+            MINIO_APP_USER: '${MINIO_APP_USER:?Set MINIO_APP_USER in .env}'
+            MINIO_APP_PASSWORD: '${MINIO_APP_PASSWORD:?Set MINIO_APP_PASSWORD in .env}'
+            MINIO_BUCKET: '${MINIO_BUCKET:-cv-studio}'
+        networks:
+            - sail
+        depends_on:
+            minio:
+                condition: service_healthy
+        restart: 'no'
+networks:
+    sail:
+        driver: bridge
+volumes:
+    sail-mysql:
+        driver: local
+    sail-minio:
+        driver: local
